@@ -1,0 +1,89 @@
+name: 'Syzygy Courtroom Evidence Verifier (UCO/CASE 1.3+ & Dual-PQC)'
+description: 'Zero-dependency Apache-2.0 CLI verifying UCO/CASE 1.3+ forensic evidence bundles across 36 deterministic statutory rules (Dual-PQC seals, CJEU C-548/21, FRE 902(14), eIDAS 2.0, UK FSR §97.4, ISO 21043, C2PA 2.1, EU AI Act) with OASIS SARIF 2.1.0 output.'
+author: 'Syzygy Holdings B.V. (Standalone EU Entity) & Syzygy Defense, Inc. (Standalone US Entity)'
+branding:
+  icon: 'check-circle'
+  color: 'blue'
+
+inputs:
+  bundle:
+    description: 'Path to the UCO/CASE 1.3+ JSON-LD courtroom evidence bundle file to verify'
+    required: true
+  strict:
+    description: 'Treat advisory warnings (e.g., documented clock-skew > 250 ms) as exit-code-1 failures ("true" or "false")'
+    required: false
+    default: 'false'
+  sarif-output:
+    description: 'Output file path for OASIS SARIF 2.1.0 report'
+    required: false
+    default: 'syzygy-case-verify.sarif'
+  json-output:
+    description: 'Output file path for full JSON verification report'
+    required: false
+    default: 'syzygy-case-verify-report.json'
+
+outputs:
+  verdict:
+    description: 'Verification verdict (ADMISSIBLE_VERIFIED, ADVISORY_WARNINGS, or REJECTED_TAMPERED_OR_NONCOMPLIANT)'
+    value: ${{ steps.case_verify.outputs.verdict }}
+  score-pct:
+    description: 'Verification score percentage (0-100)'
+    value: ${{ steps.case_verify.outputs.score_pct }}
+  passed-count:
+    description: 'Number of passed rules out of 36'
+    value: ${{ steps.case_verify.outputs.passed_count }}
+  failed-count:
+    description: 'Number of failed rules'
+    value: ${{ steps.case_verify.outputs.failed_count }}
+  warning-count:
+    description: 'Number of advisory warning rules'
+    value: ${{ steps.case_verify.outputs.warning_count }}
+  sarif-path:
+    description: 'Path to the generated SARIF 2.1.0 report file'
+    value: ${{ steps.case_verify.outputs.sarif_path }}
+  json-path:
+    description: 'Path to the generated JSON verification report file'
+    value: ${{ steps.case_verify.outputs.json_path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Syzygy Courtroom Evidence Verifier
+      id: case_verify
+      shell: bash
+      env:
+        INPUT_BUNDLE: ${{ inputs.bundle }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_SARIF: ${{ inputs.sarif-output }}
+        INPUT_JSON: ${{ inputs.json-output }}
+        CLI_BIN: ${{ github.action_path }}/bin/syzygy-case-verify.mjs
+      run: |
+        set -euo pipefail
+        STRICT_ARGS=()
+        if [ "$INPUT_STRICT" = "true" ]; then
+          STRICT_ARGS+=(--strict)
+        fi
+
+        VERIFY_EXIT=0
+        node "$CLI_BIN" verify "$INPUT_BUNDLE" --json --out "$INPUT_JSON" "${STRICT_ARGS[@]}" || VERIFY_EXIT=$?
+        node "$CLI_BIN" verify "$INPUT_BUNDLE" --sarif --out "$INPUT_SARIF" "${STRICT_ARGS[@]}" || true
+
+        node -e '
+          const fs = require("node:fs");
+          const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const out = [
+            `verdict=${report.verdict}`,
+            `score_pct=${report.scorePct}`,
+            `passed_count=${report.passedCount}`,
+            `failed_count=${report.failedCount}`,
+            `warning_count=${report.warningCount}`,
+            `sarif_path=${process.argv[2]}`,
+            `json_path=${process.argv[1]}`,
+          ].join("\n") + "\n";
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
+        ' "$INPUT_JSON" "$INPUT_SARIF"
+
+        if [ "$VERIFY_EXIT" -ne 0 ]; then
+          echo "Courtroom evidence verification failed with exit code $VERIFY_EXIT."
+          exit "$VERIFY_EXIT"
+        fi

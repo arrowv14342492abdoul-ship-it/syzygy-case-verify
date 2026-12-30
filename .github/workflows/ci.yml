@@ -1,0 +1,77 @@
+name: CI — Syzygy Courtroom Evidence Verifier
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  test:
+    name: Node.js ${{ matrix.node-version }} Test & Self-Test
+    runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install audited PQC dependency (@noble/post-quantum)
+        run: npm ci --ignore-scripts 2>/dev/null || npm install --no-audit --no-fund --ignore-scripts
+
+      - name: Verify strict 1-dependency policy (@noble/post-quantum only)
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const deps = Object.keys(pkg.dependencies || {});
+            if (deps.length !== 1 || deps[0] !== "@noble/post-quantum") {
+              console.error("Unexpected runtime dependencies:", deps);
+              process.exit(1);
+            }
+            console.log("Strict 1-dependency PQC floor verified (@noble/post-quantum).");
+          '
+
+      - name: Run Node.js unit & adversarial test suite
+        run: node --test test/caseVerify.test.mjs
+
+      - name: Run CLI end-to-end self-test
+        run: node bin/syzygy-case-verify.mjs selftest
+
+      - name: Verify sample EU/US bundle generation, SARIF 2.1.0 & CycloneDX 1.6 CBOM
+        run: |
+          node bin/syzygy-case-verify.mjs sample --jurisdiction EU --out /tmp/sample-eu.case.json
+          node bin/syzygy-case-verify.mjs verify /tmp/sample-eu.case.json --strict --sarif-out /tmp/sample-eu.sarif --cbom-out /tmp/sample-eu.cdx.json
+          node bin/syzygy-case-verify.mjs sample --jurisdiction US --out /tmp/sample-us.case.json
+          node bin/syzygy-case-verify.mjs verify /tmp/sample-us.case.json --cbom --out /tmp/sample-us.cdx.json --strict
+          node bin/syzygy-case-verify.mjs rules --json > /dev/null
+          node bin/syzygy-case-verify.mjs version
+          npm pack --dry-run
+
+      - name: Publish to npmjs with Sigstore OIDC provenance (on release)
+        if: github.event_name == 'release'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN not configured; skipping publish."
+            exit 0
+          fi
+          npm publish --access public --provenance

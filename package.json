@@ -5,16 +5,16 @@
   "type": "module",
   "license": "Apache-2.0",
   "author": "Syzygy Holdings B.V. (Standalone EU Entity) & Syzygy Defense, Inc. (Standalone US Entity)",
-  "homepage": "https://github.com/arrowv14342492abdoul-ship-it/syzygy-case-verify#readme",
+  "homepage": "https://syzygy-pqc.eu/?dealroom=commercial&pkg=case-verify",
   "bugs": {
     "url": "https://github.com/arrowv14342492abdoul-ship-it/syzygy-case-verify/issues"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/arrowv14342492abdoul-ship-it/syzygy-case-verify.git"
+    "url": "git+https://github.com/arrowv14342492abdoul-ship-it/syzygy-case-verify.git"
   },
   "bin": {
-    "syzygy-case-verify": "./bin/syzygy-case-verify.mjs"
+    "syzygy-case-verify": "bin/syzygy-case-verify.mjs"
   },
   "exports": {
     ".": "./src/index.mjs"
@@ -26,7 +26,8 @@
     "LICENSE",
     "README.md",
     "SECURITY.md",
-    "CONTRIBUTING.md"
+    "CONTRIBUTING.md",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=18.0.0"

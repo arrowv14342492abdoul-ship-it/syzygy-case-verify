@@ -1,17 +1,6 @@
 /**
- * @fileoverview Comprehensive zero-dependency Node.js (`node:test`) test suite
- * for @syzygy-pqc/case-verify v1.0.0.
- *
- * Covers:
- *   - 36-rule catalog invariants (CV-001..CV-036 across 6 families x 6 rules)
- *   - Valid EU & US UCO/CASE 1.3+ bundles passing 36/36 rules
- *   - Deterministic Dual-PQC digest computation (SHA-512, SHA3-512, domain-separated combiner)
- *   - Sample tampered bundle catching CV-007, CV-017, CV-025, CV-034
- *   - Granular failure/warning tests across all 36 rules (CV-001 through CV-036)
- *   - Advisory warnings & --strict escalation semantics
- *   - OASIS SARIF 2.1.0 schema & plain-text report formatting
- *   - CLI subcommands (`verify`, `selftest`, `sample`, `rules`, `version`, `--help`) and exit codes
- *   - Cleanroom zero-dependency, standalone legal entity, zero-leak, and strict lawful boundary checks
+ * @fileoverview Comprehensive Node.js (`node:test`) functional & adversarial test suite
+ * for @syzygy-pqc/case-verify v1.1.0 (1 audited runtime dependency: @noble/post-quantum).
  *
  * Copyright 2026 Syzygy Holdings B.V. (Standalone EU Entity) & Syzygy Defense, Inc. (Standalone US Entity).
  * Licensed under the Apache License, Version 2.0.
@@ -19,6 +8,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,11 +28,16 @@ import {
   listRulesByFamily,
   canonicalizeJson,
   computeDualDigest,
+  computeMerkleLeafHash,
   computeMerkleRoot,
+  verifyMerkleInclusion,
+  generateDualPqcKeyPair,
+  sealCaseBundleWithDualPqc,
   verifyCaseBundle,
   createSampleValidBundle,
   createSampleTamperedBundle,
   formatSarif,
+  formatCycloneDxCbom,
   formatTextReport,
 } from '../src/index.mjs';
 
@@ -52,8 +47,8 @@ const PKG_ROOT = path.resolve(__dirname, '..');
 const CLI_PATH = path.join(PKG_ROOT, 'bin', 'syzygy-case-verify.mjs');
 
 /**
- * Helper to deep-clone a valid EU bundle and re-seal its digests/PQC envelope
- * after modifying a specific field so only the targeted rule fails.
+ * Helper to deep-clone a valid EU bundle and update digest metadata after mutating
+ * a targeted non-crypto field for individual rule failure assertions.
  */
 function cloneAndReseal(mutator) {
   const b = createSampleValidBundle('EU');
@@ -65,6 +60,22 @@ function cloneAndReseal(mutator) {
   b.signatures.mlDsa87.signedDigest = digests.dualCombiner;
   b.signatures.slhDsa256s.signedDigest = digests.dualCombiner;
   return b;
+}
+
+let cachedWarnBundle = null;
+/**
+ * Real ML-DSA-87 + SLH-DSA-SHAKE-256s signed bundle where ONLY CV-021 emits WARN (clock skew > 250ms documented).
+ */
+function getSignedWarningBundle() {
+  if (!cachedWarnBundle) {
+    const base = createSampleValidBundle('EU');
+    base.preservationTelemetry.clockSkew.measuredSkewMs = 480;
+    base.preservationTelemetry.clockSkew.skewJustification =
+      'Handset RTC drifted while in airplane mode; +480 ms offset calibrated in timeline.';
+    base.preservationTelemetry.clockSkew.offsetAppliedInTimeline = true;
+    cachedWarnBundle = sealCaseBundleWithDualPqc(base, { keyPrefix: 'syzygy-eu-warn-test' });
+  }
+  return structuredClone(cachedWarnBundle);
 }
 
 function getFinding(report, ruleId) {
@@ -114,7 +125,7 @@ test('02. Valid EU lawful sample bundle passes all 36/36 rules cleanly', () => {
   assert.equal(report.failedCount, 0);
   assert.equal(report.warningCount, 0);
   assert.equal(report.scorePct, 100);
-  assert.equal(report.verifierVersion, '1.0.0');
+  assert.equal(report.verifierVersion, PACKAGE_VERSION);
   assert.equal(report.findings.length, 36);
   assert.match(report.computedDigests.sha512, /^[0-9a-f]{128}$/);
   assert.match(report.computedDigests.sha3_512, /^[0-9a-f]{128}$/);
@@ -380,12 +391,7 @@ test('23. CV-019 & CV-020 fail when FRE 902(14) or eIDAS 2.0 ETSI EN 319 422 att
 });
 
 test('24. CV-021 returns ADVISORY_WARNINGS when clock skew > 250 ms is documented, FAIL when undocumented', () => {
-  const bWarn = cloneAndReseal((x) => {
-    x.preservationTelemetry.clockSkew.measuredSkewMs = 480;
-    x.preservationTelemetry.clockSkew.skewJustification =
-      'Handset RTC drifted while in airplane mode; +480 ms offset calibrated in timeline.';
-    x.preservationTelemetry.clockSkew.offsetAppliedInTimeline = true;
-  });
+  const bWarn = getSignedWarningBundle();
   const rNonStrict = verifyCaseBundle(bWarn, { strict: false });
   assert.equal(rNonStrict.verdict, 'ADVISORY_WARNINGS');
   assert.equal(rNonStrict.ok, true);
@@ -522,7 +528,7 @@ test('31. formatTextReport renders verdict, digests, 6 families, and findings cl
 
 test('32. CLI `selftest`, `version`, `--help`, and `rules --json` succeed with exit code 0', () => {
   const selfOut = execFileSync(process.execPath, [CLI_PATH, 'selftest'], { encoding: 'utf8' });
-  assert.match(selfOut, /ALL SELF-TESTS PASSED \(4\/4\)/);
+  assert.match(selfOut, /ALL SELF-TESTS PASSED \(5\/5\)/);
 
   const verOut = execFileSync(process.execPath, [CLI_PATH, 'version'], { encoding: 'utf8' });
   assert.equal(verOut.trim(), `${PACKAGE_NAME} v${PACKAGE_VERSION}`);
@@ -576,13 +582,8 @@ test('33. CLI `sample` + `verify` end-to-end (EU valid=0, US valid=0, tampered=1
     const sarifOut = JSON.parse(verTamp.stdout);
     assert.ok(sarifOut.runs[0].results.length >= 4);
 
-    // Warning bundle: exit 0 without --strict, exit 1 with --strict
-    const warnBundle = cloneAndReseal((x) => {
-      x.preservationTelemetry.clockSkew.measuredSkewMs = 400;
-      x.preservationTelemetry.clockSkew.skewJustification =
-        'Documented airplane-mode RTC drift calibrated in timeline.';
-      x.preservationTelemetry.clockSkew.offsetAppliedInTimeline = true;
-    });
+    // Real Dual-PQC signed warning bundle: exit 0 without --strict, exit 1 with --strict
+    const warnBundle = getSignedWarningBundle();
     fs.writeFileSync(warnFile, JSON.stringify(warnBundle, null, 2), 'utf8');
 
     const verWarnOk = spawnSync(process.execPath, [CLI_PATH, 'verify', warnFile], { encoding: 'utf8' });
@@ -605,12 +606,13 @@ test('33. CLI `sample` + `verify` end-to-end (EU valid=0, US valid=0, tampered=1
 });
 
 // ===========================================================================
-// 13. Cleanroom, Zero-Dependency & Standalone Legal Entity Invariants
+// 13. Cleanroom, Strict 1-Dep Honesty & Standalone Legal Entity Invariants
 // ===========================================================================
 
-test('34. Cleanroom invariant: zero runtime dependencies, zero leaks, strict standalone entities & lawful boundary', () => {
+test('34. Cleanroom invariant: strict 1 audited dep (@noble/post-quantum), zero false zero-dep claims, zero leaks & lawful boundary', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
-  assert.deepEqual(pkg.dependencies, {});
+  assert.deepEqual(Object.keys(pkg.dependencies || {}), ['@noble/post-quantum']);
+  assert.equal(pkg.version, '1.1.0');
   assert.equal(pkg.license, 'Apache-2.0');
   assert.equal(pkg.type, 'module');
 
@@ -639,6 +641,9 @@ test('34. Cleanroom invariant: zero runtime dependencies, zero leaks, strict sta
     /lockscreen bypass/i,
     /passcode bypass/i,
     /bootloader exploit/i,
+    /zero[- ]dependenc/i,
+    /Zero external/i,
+    /dependencies-0/i,
   ];
 
   for (const rel of filesToScan) {
@@ -646,7 +651,7 @@ test('34. Cleanroom invariant: zero runtime dependencies, zero leaks, strict sta
     assert.ok(fs.existsSync(fullPath), `Expected deliverable file ${rel} to exist`);
     const content = fs.readFileSync(fullPath, 'utf8');
     for (const pat of forbiddenPatterns) {
-      assert.doesNotMatch(content, pat, `Cleanroom violation (${pat}) in ${rel}`);
+      assert.doesNotMatch(content, pat, `Cleanroom/honesty violation (${pat}) in ${rel}`);
     }
   }
 });
@@ -661,3 +666,187 @@ test('35. Malformed or null bundle inputs fail safely without uncaught exception
     assert.equal(report.scorePct, 0);
   }
 });
+
+// ===========================================================================
+// 14. Wave 89 Adversarial Cryptographic, RFC 6962 Merkle, CBOM & CLI Tests (36-48)
+// ===========================================================================
+
+test('36. ADVERSARIAL P0: Forged random 4,627 B ML-DSA-87 & 29,792 B SLH-DSA-256s bytes FAIL CV-010 and CV-011', () => {
+  const b = createSampleValidBundle('EU');
+  const randMl = crypto.randomBytes(ML_DSA_87_SIGNATURE_BYTES);
+  const randSlh = crypto.randomBytes(SLH_DSA_256S_SIGNATURE_BYTES);
+  b.signatures.mlDsa87.signatureBase64 = randMl.toString('base64');
+  b.signatures.mlDsa87.signatureSha3_512 = crypto.createHash('sha3-512').update(randMl).digest('hex');
+  b.signatures.slhDsa256s.signatureBase64 = randSlh.toString('base64');
+  b.signatures.slhDsa256s.signatureSha3_512 = crypto.createHash('sha3-512').update(randSlh).digest('hex');
+
+  const rep = verifyCaseBundle(b, { strict: true });
+  assert.equal(rep.ok, false);
+  assert.equal(rep.verdict, 'REJECTED_TAMPERED_OR_NONCOMPLIANT');
+  assert.equal(getFinding(rep, 'CV-010').status, 'FAIL');
+  assert.equal(getFinding(rep, 'CV-011').status, 'FAIL');
+});
+
+test('37. ADVERSARIAL P0: Single 1-bit flip in real ML-DSA-87 signature FAILS CV-010', () => {
+  const b = createSampleValidBundle('EU');
+  const sigBuf = Buffer.from(b.signatures.mlDsa87.signatureBase64, 'base64');
+  sigBuf[42] ^= 0x01;
+  b.signatures.mlDsa87.signatureBase64 = sigBuf.toString('base64');
+  b.signatures.mlDsa87.signatureSha3_512 = crypto.createHash('sha3-512').update(sigBuf).digest('hex');
+
+  const rep = verifyCaseBundle(b, { strict: true });
+  assert.equal(rep.ok, false);
+  assert.equal(getFinding(rep, 'CV-010').status, 'FAIL');
+  assert.equal(getFinding(rep, 'CV-011').status, 'PASS');
+});
+
+test('38. ADVERSARIAL P0: Single 1-bit flip in real SLH-DSA-256s signature FAILS CV-011', () => {
+  const b = createSampleValidBundle('US');
+  const sigBuf = Buffer.from(b.signatures.slhDsa256s.signatureBase64, 'base64');
+  sigBuf[1000] ^= 0x80;
+  b.signatures.slhDsa256s.signatureBase64 = sigBuf.toString('base64');
+  b.signatures.slhDsa256s.signatureSha3_512 = crypto.createHash('sha3-512').update(sigBuf).digest('hex');
+
+  const rep = verifyCaseBundle(b, { strict: true });
+  assert.equal(rep.ok, false);
+  assert.equal(getFinding(rep, 'CV-010').status, 'PASS');
+  assert.equal(getFinding(rep, 'CV-011').status, 'FAIL');
+});
+
+test('39. ADVERSARIAL P0: Substituting wrong ML-DSA-87 / SLH-DSA-256s public key FAILS CV-010 and CV-011', () => {
+  const b = createSampleValidBundle('EU');
+  const other = generateDualPqcKeyPair('unrelated-attacker-keypair');
+  const otherMlPk = Buffer.from(other.mlDsa87.publicKey);
+  const otherSlhPk = Buffer.from(other.slhDsa256s.publicKey);
+  b.signatures.mlDsa87.publicKeyBase64 = otherMlPk.toString('base64');
+  b.signatures.mlDsa87.publicKeyFingerprintSha3_512 = crypto.createHash('sha3-512').update(otherMlPk).digest('hex');
+  b.signatures.slhDsa256s.publicKeyBase64 = otherSlhPk.toString('base64');
+  b.signatures.slhDsa256s.publicKeyFingerprintSha3_512 = crypto.createHash('sha3-512').update(otherSlhPk).digest('hex');
+
+  const rep = verifyCaseBundle(b, { strict: true });
+  assert.equal(getFinding(rep, 'CV-010').status, 'FAIL');
+  assert.equal(getFinding(rep, 'CV-011').status, 'FAIL');
+});
+
+test('40. ADVERSARIAL P1: Mutating Merkle leafIndex (0 -> 3) without matching bit positions FAILS CV-012', () => {
+  const b = createSampleValidBundle('EU');
+  b.signatures.merkleProof.leafIndex = 3;
+  const rep = verifyCaseBundle(b, { strict: true });
+  assert.equal(getFinding(rep, 'CV-012').status, 'FAIL');
+  assert.match(getFinding(rep, 'CV-012').evidence, /position mismatch/i);
+});
+
+test('41. ADVERSARIAL P1: Mutating Merkle treeSize (4 -> 1 or 4 -> 8) FAILS CV-012 depth check', () => {
+  const b1 = createSampleValidBundle('EU');
+  b1.signatures.merkleProof.treeSize = 1;
+  assert.equal(getFinding(verifyCaseBundle(b1), 'CV-012').status, 'FAIL');
+
+  const b2 = createSampleValidBundle('EU');
+  b2.signatures.merkleProof.treeSize = 8;
+  assert.equal(getFinding(verifyCaseBundle(b2), 'CV-012').status, 'FAIL');
+});
+
+test('42. RFC 6962 0x00 leaf & 0x01 internal node domain separation verified bit-exact', () => {
+  const h0 = 'a'.repeat(128);
+  const h1 = 'b'.repeat(128);
+  const leaf0 = computeMerkleLeafHash(h0);
+  const expectedLeaf0 = crypto.createHash('sha3-512').update(Buffer.from([0x00])).update(h0, 'utf8').digest('hex');
+  assert.equal(leaf0, expectedLeaf0);
+
+  const leaf1 = computeMerkleLeafHash(h1);
+  const expectedRoot = crypto
+    .createHash('sha3-512')
+    .update(Buffer.from([0x01]))
+    .update(Buffer.from(leaf0, 'hex'))
+    .update(Buffer.from(leaf1, 'hex'))
+    .digest('hex');
+  assert.equal(computeMerkleRoot(leaf0, [{ position: 'right', hash: leaf1 }], { leafIndex: 0, treeSize: 2 }), expectedRoot);
+});
+
+test('43. RFC 6962 odd treeSize=3 carry-up inclusion proof verifies leafIndex=2 cleanly and rejects forged position', () => {
+  const l0 = computeMerkleLeafHash('1'.repeat(128));
+  const l1 = computeMerkleLeafHash('2'.repeat(128));
+  const l2 = computeMerkleLeafHash('3'.repeat(128));
+  const leftParent = computeMerkleRoot(l0, [{ position: 'right', hash: l1 }], { leafIndex: 0, treeSize: 2 });
+  const root = computeMerkleRoot(leftParent, [{ position: 'right', hash: l2 }], { leafIndex: 0, treeSize: 2 });
+
+  const ok = verifyMerkleInclusion(l2, [{ position: 'left', hash: leftParent }], 2, 3, root);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.computedRoot, root);
+
+  const badPos = verifyMerkleInclusion(l2, [{ position: 'right', hash: leftParent }], 2, 3, root);
+  assert.equal(badPos.valid, false);
+});
+
+test('44. RFC 8785 JCS canonicalizeJson normalizes -0 to 0 and skips undefined properties', () => {
+  assert.equal(canonicalizeJson({ z: -0, a: [1, -0], omit: undefined }), '{"a":[1,0],"z":0}');
+});
+
+test('45. formatCycloneDxCbom emits strict CycloneDX 1.6 CBOM with RFC 4122 UUID and dynamic PQC OIDs', () => {
+  const validBundle = createSampleValidBundle('EU');
+  const validRep = verifyCaseBundle(validBundle, { strict: true });
+  const cbom = formatCycloneDxCbom(validRep, 'exhibit-eu.case.json', validBundle);
+
+  assert.equal(cbom.bomFormat, 'CycloneDX');
+  assert.equal(cbom.specVersion, '1.6');
+  assert.match(cbom.serialNumber, /^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  const names = cbom.components.map((c) => c.name);
+  assert.ok(names.includes('SHA-512'));
+  assert.ok(names.includes('SHA3-512'));
+  assert.ok(names.includes('ML-DSA-87'));
+  assert.ok(names.includes('SLH-DSA-SHAKE-256s'));
+  assert.ok(names.includes('ML-KEM-1024'));
+  assert.ok(names.includes('AES-256-GCM'));
+
+  // Dynamic reflection: when ML-DSA-87 fails, ML-DSA-87 is NOT claimed verified in CBOM
+  const bad = createSampleValidBundle('EU');
+  bad.signatures.mlDsa87.signatureBase64 = Buffer.alloc(ML_DSA_87_SIGNATURE_BYTES, 0).toString('base64');
+  const badCbom = formatCycloneDxCbom(verifyCaseBundle(bad), 'bad.case.json', bad);
+  assert.ok(!badCbom.components.some((c) => c.name === 'ML-DSA-87'));
+});
+
+test('46. CLI accepts --license, --crl, and --quiet flags cleanly without Exit 2 (P0 fix)', () => {
+  const r1 = spawnSync(process.execPath, [CLI_PATH, 'selftest', '--quiet'], { encoding: 'utf8' });
+  assert.equal(r1.status, 0);
+
+  const r2 = spawnSync(process.execPath, [CLI_PATH, 'selftest', '--license', '/tmp/nonexistent-lic.json', '--crl', '/tmp/nonexistent-crl.json', '--quiet'], { encoding: 'utf8' });
+  assert.equal(r2.status, 0);
+
+  const r3 = spawnSync(process.execPath, [CLI_PATH, '--license', '/tmp/nonexistent-lic.json', 'selftest', '--quiet'], { encoding: 'utf8' });
+  assert.equal(r3.status, 0);
+});
+
+test('47. CLI single-pass verify emits JSON + --sarif-out + --cbom-out simultaneously', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'syzygy-case-cbom-'));
+  try {
+    const euFile = path.join(tmpDir, 'eu.case.json');
+    const jsonOut = path.join(tmpDir, 'report.json');
+    const sarifOut = path.join(tmpDir, 'report.sarif');
+    const cbomOut = path.join(tmpDir, 'report.cdx.json');
+
+    fs.writeFileSync(euFile, JSON.stringify(createSampleValidBundle('EU'), null, 2));
+    const run = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'verify', euFile, '--strict', '--json', '--out', jsonOut, '--sarif-out', sarifOut, '--cbom-out', cbomOut, '--quiet'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(run.status, 0);
+    assert.equal(JSON.parse(fs.readFileSync(jsonOut, 'utf8')).verdict, 'ADMISSIBLE_VERIFIED');
+    assert.equal(JSON.parse(fs.readFileSync(sarifOut, 'utf8')).version, '2.1.0');
+    assert.equal(JSON.parse(fs.readFileSync(cbomOut, 'utf8')).specVersion, '1.6');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('48. Live end-to-end sealCaseBundleWithDualPqc() seals fresh bundle passing 36/36 real ML-DSA-87 + SLH-DSA-256s checks', () => {
+  const fresh = getSignedWarningBundle();
+  const rep = verifyCaseBundle(fresh, { strict: false });
+  assert.equal(getFinding(rep, 'CV-010').status, 'PASS');
+  assert.equal(getFinding(rep, 'CV-011').status, 'PASS');
+  assert.equal(getFinding(rep, 'CV-012').status, 'PASS');
+  assert.equal(rep.passedCount, 35);
+  assert.equal(rep.warningCount, 1);
+  assert.equal(rep.failedCount, 0);
+});
+

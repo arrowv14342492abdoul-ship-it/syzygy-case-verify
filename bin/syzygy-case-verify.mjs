@@ -8,7 +8,11 @@ import {
 } from './_syzygyLicenseClient.mjs';
 try {
   const __syzArgv = process.argv.slice(2);
-  const __syzJson = __syzArgv.includes('--json') || __syzArgv.includes('--sarif') || __syzArgv.some((a) => a.startsWith('--format=json') || a.startsWith('--format=sarif'));
+  const __syzJson =
+    __syzArgv.includes('--json') ||
+    __syzArgv.includes('--sarif') ||
+    __syzArgv.includes('--cbom') ||
+    __syzArgv.some((a) => a.startsWith('--format=json') || a.startsWith('--format=sarif') || a.startsWith('--format=cbom'));
   const __syzQuiet = __syzArgv.includes('--quiet') || process.env.SYZYGY_QUIET === '1';
   const __syzLic = __syzResolveLic(__syzArgv, process.env);
   if (__syzLic.present && __syzLic.certificate) {
@@ -18,20 +22,31 @@ try {
   }
   process.on('exit', (code) => {
     try {
-      __syzEmitCta({ pkgSlug: 'case-verify', starterSkuId: 'syz-pqc-radar-mtc-starter-mo', cliffSlug: 'cnsa2-cra-nis2-jan1', quiet: __syzQuiet, jsonMode: __syzJson, exitCode: typeof code === 'number' ? code : 0 });
+      // case-verify returns 1 on non-compliant bundles and 2 on CLI syntax errors; map 1 -> CTA non-compliant signal
+      const ctaCode = code === 1 ? 2 : 0;
+      if (code === 2) return;
+      __syzEmitCta({
+        pkgSlug: 'case-verify',
+        starterSkuId: 'syz-pqc-radar-mtc-starter-mo',
+        cliffSlug: 'cnsa2-cra-nis2-jan1',
+        quiet: __syzQuiet,
+        jsonMode: __syzJson,
+        exitCode: ctaCode,
+      });
     } catch {}
   });
 } catch {}
 /* END_SYZYGY_W87_LICENSE_PLG_HOOK */
 /**
- * @fileoverview Executable CLI for @syzygy-pqc/case-verify v1.0.0.
- * Zero external runtime dependencies — pure Node.js (>= 18) ESM built-ins only.
+ * @fileoverview Executable CLI for @syzygy-pqc/case-verify v1.1.0.
+ * Node.js (>= 22) ESM with 1 audited runtime dependency (`@noble/post-quantum`
+ * for real FIPS 204 ML-DSA-87 and FIPS 205 SLH-DSA-256s cryptographic verification).
  *
  * Strictly lawful, warrant/consent-authorized, zero-exploit, court-admissible DFIR verification only.
  *
  * Commands:
- *   verify <file.json> [--json] [--sarif] [--strict] [--out <file>]
- *   selftest [--json]
+ *   verify <file.json> [--json] [--sarif] [--cbom] [--strict] [--out <file>] [--sarif-out <file>] [--cbom-out <file>] [--license <file>] [--crl <file>] [--quiet]
+ *   selftest [--json] [--quiet]
  *   sample [--jurisdiction EU|US] [--tampered] [--out <file.json>]
  *   rules [--json] [--family <FAMILY>]
  *   version
@@ -46,6 +61,7 @@ try {
  * Licensed under the Apache License, Version 2.0.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -54,29 +70,32 @@ import {
   PACKAGE_AUTHOR,
   RULE_FAMILIES,
   CASE_VERIFY_RULES,
+  ML_DSA_87_SIGNATURE_BYTES,
+  SLH_DSA_256S_SIGNATURE_BYTES,
   listRulesByFamily,
   verifyCaseBundle,
   createSampleValidBundle,
   createSampleTamperedBundle,
   formatSarif,
+  formatCycloneDxCbom,
   formatTextReport,
 } from '../src/index.mjs';
 
 const HELP_TEXT = `${PACKAGE_NAME} v${PACKAGE_VERSION}
-Zero-Dependency Open-Core Courtroom Evidence Verifier (UCO/CASE 1.3+ & Dual-PQC)
-${PACKAGE_AUTHOR} | Apache-2.0 License
+Open-Core Courtroom Evidence Verifier (UCO/CASE 1.3+, Real FIPS 204/205 Dual-PQC & RFC 6962 Merkle)
+${PACKAGE_AUTHOR} | Apache-2.0 License | 1 audited dep (@noble/post-quantum)
 Strictly lawful, warrant/consent-authorized, zero-exploit verification only.
 
 USAGE:
   syzygy-case-verify <command> [options]
 
 COMMANDS:
-  verify <file.json> [--json] [--sarif] [--strict] [--out <file>]
+  verify <file.json> [--json] [--sarif] [--cbom] [--strict] [--out <file>] [--sarif-out <file>] [--cbom-out <file>] [--license <file>] [--crl <file>] [--quiet]
       Verify a UCO/CASE 1.3+ courtroom evidence bundle against all 36 deterministic rules.
-  selftest [--json]
-      Run built-in end-to-end self-verification (EU valid 36/36, US valid 36/36, tampered fail, SARIF 2.1.0).
+  selftest [--json] [--quiet]
+      Run built-in end-to-end self-verification (EU 36/36, US 36/36, tampered fail, forged PQC fail, SARIF 2.1.0, CycloneDX 1.6 CBOM).
   sample [--jurisdiction EU|US] [--tampered] [--out <file.json>]
-      Emit a self-consistent lawful sample UCO/CASE 1.3+ bundle (default: EU).
+      Emit a self-consistent lawful sample UCO/CASE 1.3+ bundle with real FIPS 204/205 signatures (default: EU).
   rules [--json] [--family <FAMILY>]
       List all 36 courtroom verification rules (CV-001..CV-036).
   version
@@ -95,16 +114,18 @@ EXIT CODES:
 EXAMPLES:
   syzygy-case-verify selftest
   syzygy-case-verify sample --jurisdiction EU --out exhibit-eu.case.json
-  syzygy-case-verify verify exhibit-eu.case.json
+  syzygy-case-verify verify exhibit-eu.case.json --strict
   syzygy-case-verify verify exhibit-eu.case.json --sarif --out report.sarif --strict
+  syzygy-case-verify verify exhibit-eu.case.json --cbom --out exhibit.cdx.json
   syzygy-case-verify rules --family DUAL_PQC_CRYPTO_SEAL --json
 `;
 
-const BOOLEAN_FLAGS = new Set(['json', 'sarif', 'strict', 'tampered', 'help', 'version']);
-const VALUE_FLAGS = new Set(['jurisdiction', 'out', 'family']);
+const BOOLEAN_FLAGS = new Set(['json', 'sarif', 'cbom', 'strict', 'tampered', 'quiet', 'help', 'version']);
+const VALUE_FLAGS = new Set(['jurisdiction', 'out', 'sarif-out', 'cbom-out', 'family', 'license', 'crl', 'format']);
 
 /**
  * Parse CLI arguments strictly so unknown flags return exit code 2.
+ * Supports --license, --crl, --quiet, --cbom, --sarif-out, and --cbom-out cleanly.
  * @param {string[]} argv
  */
 function parseArgs(argv) {
@@ -151,11 +172,6 @@ function parseArgs(argv) {
   return { flags, positionals, error: null };
 }
 
-/**
- * Write string content to file (--out) or stdout.
- * @param {string} content
- * @param {string | undefined} outPath
- */
 function emitOutput(content, outPath) {
   const finalStr = content.endsWith('\n') ? content : `${content}\n`;
   if (outPath) {
@@ -169,46 +185,56 @@ function emitOutput(content, outPath) {
 }
 
 function handleVerify(positionals, flags) {
-  if (positionals.length !== 1) {
-    process.stderr.write('Error: `verify` requires exactly one <file.json> argument.\n');
+  if (positionals.length === 0) {
+    process.stderr.write('Error: Missing <file.json> argument for `verify`.\nRun `syzygy-case-verify --help` for usage.\n');
     return 2;
   }
-  if (flags.json && flags.sarif) {
-    process.stderr.write('Error: Cannot combine --json and --sarif simultaneously.\n');
+  if (positionals.length > 1) {
+    process.stderr.write(`Error: Unexpected extra positional arguments: ${positionals.slice(1).join(', ')}\n`);
     return 2;
   }
 
-  const filePath = positionals[0];
-  let raw;
+  const targetFile = positionals[0];
+  let rawText;
   try {
-    raw = fs.readFileSync(path.resolve(filePath), 'utf8');
+    rawText = fs.readFileSync(path.resolve(targetFile), 'utf8');
   } catch (err) {
-    process.stderr.write(`Error reading bundle "${filePath}": ${err.message}\n`);
+    process.stderr.write(`Error: Could not read bundle file "${targetFile}": ${err.message}\n`);
     return 1;
   }
 
-  let bundle;
+  let parsedBundle;
   try {
-    bundle = JSON.parse(raw);
+    parsedBundle = JSON.parse(rawText);
   } catch (err) {
-    process.stderr.write(`Error parsing JSON bundle "${filePath}": ${err.message}\n`);
+    process.stderr.write(`Error: Invalid JSON in "${targetFile}": ${err.message}\n`);
     return 1;
   }
 
   const strict = Boolean(flags.strict);
-  const report = verifyCaseBundle(bundle, { strict });
+  const report = verifyCaseBundle(parsedBundle, { strict });
 
-  let output;
-  if (flags.sarif) {
-    output = JSON.stringify(formatSarif(report, filePath), null, 2);
-  } else if (flags.json) {
-    output = JSON.stringify(report, null, 2);
-  } else {
-    output = formatTextReport(report);
+  // Single-pass sidecar exports (used by GitHub Actions so verification executes only once!)
+  if (flags['sarif-out']) {
+    emitOutput(JSON.stringify(formatSarif(report, targetFile), null, 2), flags['sarif-out']);
+  }
+  if (flags['cbom-out']) {
+    emitOutput(JSON.stringify(formatCycloneDxCbom(report, targetFile, parsedBundle), null, 2), flags['cbom-out']);
   }
 
-  const written = emitOutput(output, flags.out);
-  if (written) {
+  let rendered;
+  if (flags.sarif || flags.format === 'sarif') {
+    rendered = JSON.stringify(formatSarif(report, targetFile), null, 2);
+  } else if (flags.cbom || flags.format === 'cbom') {
+    rendered = JSON.stringify(formatCycloneDxCbom(report, targetFile, parsedBundle), null, 2);
+  } else if (flags.json || flags.format === 'json') {
+    rendered = JSON.stringify(report, null, 2);
+  } else {
+    rendered = formatTextReport(report);
+  }
+
+  const written = emitOutput(rendered, flags.out);
+  if (written && !flags.quiet) {
     process.stderr.write(
       `Verification ${report.verdict} (${report.passedCount}/${report.totalRules} PASS, ${report.warningCount} WARN, ${report.failedCount} FAIL). Report written to ${written}\n`
     );
@@ -224,20 +250,34 @@ function handleSelftest(flags) {
   const usBundle = createSampleValidBundle('US');
   const tamperedBundle = createSampleTamperedBundle();
 
+  // Adversarial forged random signature check (must fail CV-010 & CV-011!)
+  const forgedBundle = createSampleValidBundle('EU');
+  const randMl = crypto.randomBytes(ML_DSA_87_SIGNATURE_BYTES);
+  const randSlh = crypto.randomBytes(SLH_DSA_256S_SIGNATURE_BYTES);
+  forgedBundle.signatures.mlDsa87.signatureBase64 = randMl.toString('base64');
+  forgedBundle.signatures.mlDsa87.signatureSha3_512 = crypto.createHash('sha3-512').update(randMl).digest('hex');
+  forgedBundle.signatures.slhDsa256s.signatureBase64 = randSlh.toString('base64');
+  forgedBundle.signatures.slhDsa256s.signatureSha3_512 = crypto.createHash('sha3-512').update(randSlh).digest('hex');
+
   const euReport = verifyCaseBundle(euBundle, { strict: true });
   const usReport = verifyCaseBundle(usBundle, { strict: true });
   const tamperedReport = verifyCaseBundle(tamperedBundle, { strict: false });
+  const forgedReport = verifyCaseBundle(forgedBundle, { strict: true });
   const sarif = formatSarif(tamperedReport, 'sample-tampered.case.json');
+  const cbom = formatCycloneDxCbom(euReport, 'sample-eu.case.json', euBundle);
 
   const tamperedFailedIds = new Set(
     tamperedReport.findings.filter((f) => f.status === 'FAIL').map((f) => f.ruleId)
+  );
+  const forgedFailedIds = new Set(
+    forgedReport.findings.filter((f) => f.status === 'FAIL').map((f) => f.ruleId)
   );
   const requiredTamperCatches = ['CV-007', 'CV-017', 'CV-025', 'CV-034'];
   const allTamperCaught = requiredTamperCatches.every((id) => tamperedFailedIds.has(id));
 
   const checks = [
     {
-      name: 'EU lawful sample bundle (36/36 PASS)',
+      name: 'EU lawful sample bundle (36/36 PASS, real ML-DSA-87 + SLH-DSA-256s)',
       passed:
         euReport.ok === true &&
         euReport.verdict === 'ADMISSIBLE_VERIFIED' &&
@@ -246,7 +286,7 @@ function handleSelftest(flags) {
       detail: `${euReport.verdict} (${euReport.passedCount}/${euReport.totalRules})`,
     },
     {
-      name: 'US lawful sample bundle (36/36 PASS)',
+      name: 'US lawful sample bundle (36/36 PASS, real ML-DSA-87 + SLH-DSA-256s)',
       passed:
         usReport.ok === true &&
         usReport.verdict === 'ADMISSIBLE_VERIFIED' &&
@@ -263,13 +303,21 @@ function handleSelftest(flags) {
       detail: `${tamperedReport.verdict} (failed=${tamperedReport.failedCount}, caught=[${requiredTamperCatches.filter((id) => tamperedFailedIds.has(id)).join(', ')}])`,
     },
     {
-      name: 'OASIS SARIF 2.1.0 output structure',
+      name: 'Forged random 4,627 B / 29,792 B PQC signatures rejected (CV-010, CV-011)',
+      passed: !forgedReport.ok && forgedFailedIds.has('CV-010') && forgedFailedIds.has('CV-011'),
+      detail: `${forgedReport.verdict} (caught=[${['CV-010', 'CV-011'].filter((id) => forgedFailedIds.has(id)).join(', ')}])`,
+    },
+    {
+      name: 'OASIS SARIF 2.1.0 & CycloneDX 1.6 CBOM structure',
       passed:
         sarif.version === '2.1.0' &&
         Array.isArray(sarif.runs) &&
         sarif.runs[0]?.tool?.driver?.rules?.length === 36 &&
-        sarif.runs[0]?.results?.length === tamperedReport.failedCount + tamperedReport.warningCount,
-      detail: `version=${sarif.version}, rules=${sarif.runs[0]?.tool?.driver?.rules?.length}, results=${sarif.runs[0]?.results?.length}`,
+        sarif.runs[0]?.results?.length === tamperedReport.failedCount + tamperedReport.warningCount &&
+        cbom.bomFormat === 'CycloneDX' &&
+        cbom.specVersion === '1.6' &&
+        cbom.components.length >= 4,
+      detail: `sarif=${sarif.version} (rules=36), cbom=${cbom.specVersion} (components=${cbom.components.length})`,
     },
   ];
 
@@ -297,7 +345,7 @@ function handleSelftest(flags) {
       `================================================================================`,
       ...checks.map((c) => `  [${c.passed ? 'PASS' : 'FAIL'}] ${c.name} -> ${c.detail}`),
       `--------------------------------------------------------------------------------`,
-      `RESULT: ${allPassed ? 'ALL SELF-TESTS PASSED (4/4)' : 'SELF-TEST FAILED'}`,
+      `RESULT: ${allPassed ? `ALL SELF-TESTS PASSED (${checks.length}/${checks.length})` : 'SELF-TEST FAILED'}`,
       `================================================================================`,
     ];
     emitOutput(lines.join('\n'), flags.out);
@@ -315,7 +363,7 @@ function handleSample(flags) {
   const bundle = flags.tampered ? createSampleTamperedBundle() : createSampleValidBundle(jur);
   const rendered = JSON.stringify(bundle, null, 2);
   const written = emitOutput(rendered, flags.out);
-  if (written) {
+  if (written && !flags.quiet) {
     process.stderr.write(
       `Generated ${flags.tampered ? 'tampered' : `valid ${jur}`} sample UCO/CASE 1.3+ bundle -> ${written}\n`
     );
@@ -370,8 +418,8 @@ function main() {
     return 0;
   }
 
-  const command = rawArgs[0];
-  const parsed = parseArgs(rawArgs.slice(1));
+  // Allow global flags like `--license <file>` or `--quiet` before subcommand too
+  const parsed = parseArgs(rawArgs);
   if (parsed.error) {
     process.stderr.write(`Error: ${parsed.error}\nRun \`syzygy-case-verify --help\` for usage.\n`);
     return 2;
@@ -387,9 +435,11 @@ function main() {
     return 0;
   }
 
+  const command = positionals[0];
+  const restPos = positionals.slice(1);
   switch (command) {
     case 'verify':
-      return handleVerify(positionals, flags);
+      return handleVerify(restPos, flags);
     case 'selftest':
       return handleSelftest(flags);
     case 'sample':
@@ -401,7 +451,7 @@ function main() {
       return 0;
     default:
       process.stderr.write(
-        `Error: Unknown command "${command}". Run \`syzygy-case-verify --help\` for usage.\n`
+        `Error: Unknown command "${command || ''}". Run \`syzygy-case-verify --help\` for usage.\n`
       );
       return 2;
   }

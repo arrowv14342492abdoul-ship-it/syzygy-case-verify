@@ -1,6 +1,7 @@
 /**
- * @fileoverview Unified public ESM entry point for @syzygy-pqc/case-verify v1.0.0.
- * Zero external dependencies — pure Node.js (>= 18) built-ins only.
+ * @fileoverview Unified public ESM entry point for @syzygy-pqc/case-verify v1.1.0.
+ * Pure Node.js (>= 22) ESM with 1 audited runtime dependency (`@noble/post-quantum`
+ * for real FIPS 204 ML-DSA-87 and FIPS 205 SLH-DSA-256s cryptographic verification).
  * Strictly lawful, warrant/consent-authorized, zero-exploit courtroom DFIR verification only.
  *
  * Copyright 2026 Syzygy Holdings B.V. (Standalone EU Entity) & Syzygy Defense, Inc. (Standalone US Entity).
@@ -27,10 +28,15 @@ export {
 export {
   canonicalizeJson,
   computeDualDigest,
+  computeMerkleLeafHash,
   computeMerkleRoot,
+  verifyMerkleInclusion,
+  generateDualPqcKeyPair,
+  sealCaseBundleWithDualPqc,
   verifyCaseBundle,
   createSampleValidBundle,
   createSampleTamperedBundle,
   formatSarif,
+  formatCycloneDxCbom,
   formatTextReport,
 } from './verifier.mjs';

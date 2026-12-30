@@ -1,16 +1,18 @@
 /**
- * @fileoverview Core verification engine, Dual-PQC digest & Merkle proof verifier,
- * EU/US lawful sample bundle generators, tampered fixture generator, SARIF 2.1.0 formatter,
- * and plain-text courtroom report formatter for @syzygy-pqc/case-verify v1.0.0.
+ * @fileoverview Core verification engine, real FIPS 204/205 Dual-PQC & RFC 6962 Merkle proof verifier,
+ * EU/US lawful sample bundle generators, tampered fixture generator, SARIF 2.1.0, CycloneDX 1.6 CBOM,
+ * and plain-text courtroom report formatter for @syzygy-pqc/case-verify v1.1.0.
  *
  * Strictly lawful, warrant/consent-authorized, zero-exploit, court-admissible DFIR verification only.
- * Zero external runtime dependencies — pure Node.js (>= 18) built-in `node:crypto` only.
+ * Node.js (>= 22) ESM with 1 audited runtime dependency (`@noble/post-quantum` for real FIPS 204/205 verification).
  *
  * Copyright 2026 Syzygy Holdings B.V. (Standalone EU Entity) & Syzygy Defense, Inc. (Standalone US Entity).
  * Licensed under the Apache License, Version 2.0.
  */
 
 import crypto from 'node:crypto';
+import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
+import { slh_dsa_sha2_256s, slh_dsa_shake_256s } from '@noble/post-quantum/slh-dsa.js';
 import {
   PACKAGE_NAME,
   PACKAGE_VERSION,
@@ -25,6 +27,7 @@ import {
   SLH_DSA_256S_PUBLIC_KEY_BYTES,
   CASE_VERIFY_RULES,
 } from './rules.mjs';
+import { PRECOMPUTED_SAMPLE_PQC_SEALS } from './samplePqcSeals.mjs';
 
 const HEX_128_RE = /^[0-9a-f]{128}$/i;
 const UUID_V1_V5_RE =
@@ -144,31 +147,93 @@ export function computeDualDigest(payloadObj) {
  * Compute domain-separated SHA3-512 Merkle leaf hash from a 128-hex artifact digest.
  * @param {string} artifactHashHex
  * @returns {string}
+/**
+ * Compute RFC 6962 single-byte domain-separated SHA3-512 leaf hash:
+ *   SHA3-512(0x00 || raw_artifact_digest_utf8)
+ * @param {string} artifactHashHex
+ * @returns {string}
  */
-function computeMerkleLeafHash(artifactHashHex) {
+export function computeMerkleLeafHash(artifactHashHex) {
   return crypto
     .createHash('sha3-512')
-    .update(`LEAF:${String(artifactHashHex).toLowerCase()}`, 'utf8')
+    .update(Buffer.from([0x00]))
+    .update(String(artifactHashHex).toLowerCase(), 'utf8')
+    .digest('hex');
+}
+
+function hashMerkleInternalNode(leftHex, rightHex) {
+  return crypto
+    .createHash('sha3-512')
+    .update(Buffer.from([0x01]))
+    .update(Buffer.from(leftHex.toLowerCase(), 'hex'))
+    .update(Buffer.from(rightHex.toLowerCase(), 'hex'))
     .digest('hex');
 }
 
 /**
- * Compute SHA3-512 binary Merkle root from a leaf hash and sibling audit path.
+ * Compute the exact expected sequence of sibling positions ('left' | 'right')
+ * for a given (leafIndex, treeSize) in an RFC 6962 binary Merkle tree.
+ * @param {number} leafIndex
+ * @param {number} treeSize
+ * @returns {Array<'left' | 'right'>}
+ */
+function expectedAuditPositions(leafIndex, treeSize) {
+  const positions = [];
+  let idx = leafIndex;
+  let sz = treeSize;
+  while (sz > 1) {
+    if (idx % 2 === 1) {
+      positions.push('left');
+    } else if (idx + 1 < sz) {
+      positions.push('right');
+    }
+    idx = Math.floor(idx / 2);
+    sz = Math.ceil(sz / 2);
+  }
+  return positions;
+}
+
+/**
+ * Compute RFC 6962 (0x01 internal node prefix) SHA3-512 binary Merkle root from leafHash + auditPath.
+ * Optionally enforces strict (leafIndex, treeSize) position & depth binding when provided.
  * @param {string} leafHashHex
  * @param {Array<{ position: 'left' | 'right', hash: string }>} auditPath
+ * @param {{ leafIndex?: number, treeSize?: number }} [bounds]
  * @returns {string}
  */
-export function computeMerkleRoot(leafHashHex, auditPath) {
+export function computeMerkleRoot(leafHashHex, auditPath, bounds = undefined) {
   if (typeof leafHashHex !== 'string' || !HEX_128_RE.test(leafHashHex)) {
     throw new Error('Invalid 128-hex Merkle leafHash');
   }
   if (!Array.isArray(auditPath)) {
     throw new Error('Merkle auditPath must be an array');
   }
+  let expectedPos = null;
+  if (bounds && bounds.treeSize !== undefined && bounds.leafIndex !== undefined) {
+    if (!Number.isInteger(bounds.treeSize) || bounds.treeSize < 1) {
+      throw new Error(`Invalid Merkle treeSize: ${String(bounds.treeSize)}`);
+    }
+    if (!Number.isInteger(bounds.leafIndex) || bounds.leafIndex < 0 || bounds.leafIndex >= bounds.treeSize) {
+      throw new Error(`Invalid Merkle leafIndex ${String(bounds.leafIndex)} for treeSize=${bounds.treeSize}`);
+    }
+    expectedPos = expectedAuditPositions(bounds.leafIndex, bounds.treeSize);
+    if (auditPath.length !== expectedPos.length) {
+      throw new Error(
+        `Merkle auditPath depth mismatch: expected ${expectedPos.length} step(s) for (leafIndex=${bounds.leafIndex}, treeSize=${bounds.treeSize}), got ${auditPath.length}`,
+      );
+    }
+  }
+
   let current = leafHashHex.toLowerCase();
-  for (const step of auditPath) {
+  for (let i = 0; i < auditPath.length; i += 1) {
+    const step = auditPath[i];
     if (!step || (step.position !== 'left' && step.position !== 'right')) {
       throw new Error('Invalid Merkle auditPath step position (expected "left" or "right")');
+    }
+    if (expectedPos && step.position !== expectedPos[i]) {
+      throw new Error(
+        `Merkle auditPath step[${i}] position mismatch for (leafIndex=${bounds.leafIndex}, treeSize=${bounds.treeSize}): expected "${expectedPos[i]}", got "${step.position}"`,
+      );
     }
     if (typeof step.hash !== 'string' || !HEX_128_RE.test(step.hash)) {
       throw new Error('Invalid 128-hex sibling hash in Merkle auditPath');
@@ -176,13 +241,28 @@ export function computeMerkleRoot(leafHashHex, auditPath) {
     const sibling = step.hash.toLowerCase();
     const left = step.position === 'left' ? sibling : current;
     const right = step.position === 'left' ? current : sibling;
-    current = crypto.createHash('sha3-512').update(`NODE:${left}:${right}`, 'utf8').digest('hex');
+    current = hashMerkleInternalNode(left, right);
   }
   return current;
 }
 
 /**
- * Build a complete binary SHA3-512 Merkle tree and return root + auditPath for targetIndex.
+ * Full RFC 6962 inclusion proof verification strictly binding leafHash, auditPath,
+ * (leafIndex, treeSize) bit-positions, and expectedRootHex.
+ */
+export function verifyMerkleInclusion(leafHashHex, auditPath, leafIndex, treeSize, expectedRootHex) {
+  try {
+    const computedRoot = computeMerkleRoot(leafHashHex, auditPath, { leafIndex, treeSize });
+    const valid = timingSafeHexEqual(computedRoot, expectedRootHex);
+    return { valid, computedRoot, error: valid ? null : 'Computed Merkle root does not match expected rootHash.' };
+  } catch (err) {
+    return { valid: false, computedRoot: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Build a complete RFC 6962 (0x01 internal node) SHA3-512 binary Merkle tree and return root + auditPath.
+ * Unpaired rightmost nodes carry up cleanly without dummy leaf duplication.
  * @param {string[]} leafHashes
  * @param {number} targetIndex
  */
@@ -192,23 +272,20 @@ function buildMerkleProof(leafHashes, targetIndex) {
   const auditPath = [];
 
   while (level.length > 1) {
-    if (level.length % 2 === 1) {
-      level.push(level[level.length - 1]);
-    }
     const isRight = idx % 2 === 1;
-    const siblingIdx = isRight ? idx - 1 : idx + 1;
-    auditPath.push({
-      position: isRight ? 'left' : 'right',
-      hash: level[siblingIdx],
-    });
+    if (isRight) {
+      auditPath.push({ position: 'left', hash: level[idx - 1] });
+    } else if (idx + 1 < level.length) {
+      auditPath.push({ position: 'right', hash: level[idx + 1] });
+    }
+
     const nextLevel = [];
     for (let i = 0; i < level.length; i += 2) {
-      nextLevel.push(
-        crypto
-          .createHash('sha3-512')
-          .update(`NODE:${level[i]}:${level[i + 1]}`, 'utf8')
-          .digest('hex')
-      );
+      if (i + 1 < level.length) {
+        nextLevel.push(hashMerkleInternalNode(level[i], level[i + 1]));
+      } else {
+        nextLevel.push(level[i]);
+      }
     }
     level = nextLevel;
     idx = Math.floor(idx / 2);
@@ -239,26 +316,34 @@ function timingSafeHexEqual(a, b) {
 }
 
 /**
- * Deterministic SHA3-512 counter-mode byte generator (portable across Node >= 18).
- * Used strictly for deterministic sample fixture generation.
- * @param {string} seed
- * @param {number} byteLength
- * @returns {Buffer}
+ * Domain-separated signing message bytes bound to the bundle's recomputed dualCombiner.
+ * @param {string} dualCombinerHex
+ * @returns {Uint8Array}
  */
-function deterministicBytes(seed, byteLength) {
-  const chunks = [];
-  let produced = 0;
-  let counter = 0;
-  while (produced < byteLength) {
-    const block = crypto
-      .createHash('sha3-512')
-      .update(`${seed}:${counter}`, 'utf8')
-      .digest();
-    chunks.push(block);
-    produced += block.length;
-    counter += 1;
+function buildPqcSigningMessage(dualCombinerHex) {
+  return new TextEncoder().encode(`SYZYGY-CASE-VERIFY-PQC-V1:${String(dualCombinerHex).toLowerCase()}`);
+}
+
+/**
+ * Generate real FIPS 204 ML-DSA-87 & FIPS 205 SLH-DSA-SHAKE-256s keypairs via @noble/post-quantum.
+ * @param {string} [seedPrefix] Optional deterministic seed prefix for reproducible testing.
+ */
+export function generateDualPqcKeyPair(seedPrefix) {
+  let mlSeed;
+  let slhSeed;
+  if (typeof seedPrefix === 'string' && seedPrefix.length > 0) {
+    mlSeed = new Uint8Array(crypto.createHash('sha256').update(`${seedPrefix}:ml-dsa-87`).digest());
+    slhSeed = new Uint8Array(
+      Buffer.concat([
+        crypto.createHash('sha256').update(`${seedPrefix}:slh-dsa:1`).digest(),
+        crypto.createHash('sha256').update(`${seedPrefix}:slh-dsa:2`).digest(),
+        crypto.createHash('sha256').update(`${seedPrefix}:slh-dsa:3`).digest(),
+      ]),
+    );
   }
-  return Buffer.concat(chunks).subarray(0, byteLength);
+  const mlDsa87 = mlSeed ? ml_dsa87.keygen(mlSeed) : ml_dsa87.keygen();
+  const slhDsa256s = slhSeed ? slh_dsa_shake_256s.keygen(slhSeed) : slh_dsa_shake_256s.keygen();
+  return { mlDsa87, slhDsa256s };
 }
 
 /**
@@ -718,11 +803,17 @@ function buildRuleEvaluators(bundle, ctx) {
       const sigFpOk = sigFp !== null && timingSafeHexEqual(ml.signatureSha3_512, sigFp);
       const digestBound =
         ctx.computedDigests && timingSafeHexEqual(ml.signedDigest, ctx.computedDigests.dualCombiner);
-      const entropyOk =
-        sigBuf !== null &&
-        pkBuf !== null &&
-        countDistinctBytes(sigBuf) >= 128 &&
-        countDistinctBytes(pkBuf) >= 128;
+
+      let cryptoSigValid = false;
+      let cryptoError = null;
+      if (sigLenOk && pkLenOk && digestBound) {
+        try {
+          const msgBytes = buildPqcSigningMessage(ctx.computedDigests.dualCombiner);
+          cryptoSigValid = ml_dsa87.verify(new Uint8Array(sigBuf), msgBytes, new Uint8Array(pkBuf));
+        } catch (err) {
+          cryptoError = err instanceof Error ? err.message : String(err);
+        }
+      }
 
       if (
         algoOk &&
@@ -733,11 +824,11 @@ function buildRuleEvaluators(bundle, ctx) {
         pkFpOk &&
         sigFpOk &&
         digestBound &&
-        entropyOk
+        cryptoSigValid
       ) {
         return {
           status: 'PASS',
-          evidence: `FIPS 204 ML-DSA-87 verified (${ML_DSA_87_SIGNATURE_BYTES} B sig, ${ML_DSA_87_PUBLIC_KEY_BYTES} B pk, keyId=${ml.keyId}, bound to dualCombiner).`,
+          evidence: `FIPS 204 ML-DSA-87 cryptographically verified via @noble/post-quantum (${ML_DSA_87_SIGNATURE_BYTES} B sig, ${ML_DSA_87_PUBLIC_KEY_BYTES} B pk, keyId=${ml.keyId}).`,
         };
       }
       const reasons = [];
@@ -748,7 +839,9 @@ function buildRuleEvaluators(bundle, ctx) {
       if (!pkFpOk) reasons.push('publicKey SHA3-512 fingerprint mismatch');
       if (!sigFpOk) reasons.push('signature SHA3-512 fingerprint mismatch');
       if (!digestBound) reasons.push('signedDigest does not match recomputed dualCombiner');
-      if (!entropyOk) reasons.push('degenerate/low-entropy signature or key bytes');
+      if (sigLenOk && pkLenOk && digestBound && !cryptoSigValid) {
+        reasons.push(cryptoError ? `ML-DSA-87 verify error (${cryptoError})` : 'ML-DSA-87 cryptographic signature verification FAILED');
+      }
       return {
         status: 'FAIL',
         evidence: `FIPS 204 ML-DSA-87 verification failed: ${reasons.join('; ')}.`,
@@ -763,7 +856,8 @@ function buildRuleEvaluators(bundle, ctx) {
           evidence: 'Missing signatures.slhDsa256s FIPS 205 SLH-DSA-256s archival seal.',
         };
       }
-      const algoOk = /^(FIPS-205-)?SLH-DSA-(SHAKE-|SHA2-)?256s$/i.test(String(slh.algorithm || ''));
+      const algoStr = String(slh.algorithm || '');
+      const algoOk = /^(FIPS-205-)?SLH-DSA-(SHAKE-|SHA2-)?256s$/i.test(algoStr);
       const stdOk = slh.nistStandard === 'FIPS 205' && slh.securityCategory === 5;
       const sigBuf = strictDecodeBase64(slh.signatureBase64);
       const pkBuf = strictDecodeBase64(slh.publicKeyBase64);
@@ -775,11 +869,18 @@ function buildRuleEvaluators(bundle, ctx) {
       const sigFpOk = sigFp !== null && timingSafeHexEqual(slh.signatureSha3_512, sigFp);
       const digestBound =
         ctx.computedDigests && timingSafeHexEqual(slh.signedDigest, ctx.computedDigests.dualCombiner);
-      const entropyOk =
-        sigBuf !== null &&
-        pkBuf !== null &&
-        countDistinctBytes(sigBuf) >= 128 &&
-        countDistinctBytes(pkBuf) >= 24;
+
+      let cryptoSigValid = false;
+      let cryptoError = null;
+      if (algoOk && sigLenOk && pkLenOk && digestBound) {
+        try {
+          const msgBytes = buildPqcSigningMessage(ctx.computedDigests.dualCombiner);
+          const verifierImpl = /SHA2-/i.test(algoStr) ? slh_dsa_sha2_256s : slh_dsa_shake_256s;
+          cryptoSigValid = verifierImpl.verify(new Uint8Array(sigBuf), msgBytes, new Uint8Array(pkBuf));
+        } catch (err) {
+          cryptoError = err instanceof Error ? err.message : String(err);
+        }
+      }
 
       if (
         algoOk &&
@@ -790,11 +891,11 @@ function buildRuleEvaluators(bundle, ctx) {
         pkFpOk &&
         sigFpOk &&
         digestBound &&
-        entropyOk
+        cryptoSigValid
       ) {
         return {
           status: 'PASS',
-          evidence: `FIPS 205 ${slh.algorithm} verified (${SLH_DSA_256S_SIGNATURE_BYTES} B sig, ${SLH_DSA_256S_PUBLIC_KEY_BYTES} B pk, keyId=${slh.keyId}, bound to dualCombiner).`,
+          evidence: `FIPS 205 ${slh.algorithm} cryptographically verified via @noble/post-quantum (${SLH_DSA_256S_SIGNATURE_BYTES} B sig, ${SLH_DSA_256S_PUBLIC_KEY_BYTES} B pk, keyId=${slh.keyId}).`,
         };
       }
       const reasons = [];
@@ -805,7 +906,9 @@ function buildRuleEvaluators(bundle, ctx) {
       if (!pkFpOk) reasons.push('publicKey SHA3-512 fingerprint mismatch');
       if (!sigFpOk) reasons.push('signature SHA3-512 fingerprint mismatch');
       if (!digestBound) reasons.push('signedDigest does not match recomputed dualCombiner');
-      if (!entropyOk) reasons.push('degenerate/low-entropy signature or key bytes');
+      if (algoOk && sigLenOk && pkLenOk && digestBound && !cryptoSigValid) {
+        reasons.push(cryptoError ? `SLH-DSA-256s verify error (${cryptoError})` : 'SLH-DSA-256s cryptographic signature verification FAILED');
+      }
       return {
         status: 'FAIL',
         evidence: `FIPS 205 SLH-DSA-256s verification failed: ${reasons.join('; ')}.`,
@@ -841,29 +944,27 @@ function buildRuleEvaluators(bundle, ctx) {
       if (!timingSafeHexEqual(mp.leafHash, expectedLeaf)) {
         return {
           status: 'FAIL',
-          evidence: 'Merkle leafHash does not match SHA3-512("LEAF:" || evidenceManifest.fullImageHashSha3_512).',
+          evidence: 'Merkle leafHash does not match RFC 6962 SHA3-512(0x00 || evidenceManifest.fullImageHashSha3_512).',
         };
       }
-      try {
-        const computedRoot = computeMerkleRoot(mp.leafHash, mp.auditPath);
-        const matchesProofRoot = timingSafeHexEqual(computedRoot, mp.rootHash);
-        const matchesManifestRoot = timingSafeHexEqual(computedRoot, manifest?.merkleRoot);
-        if (matchesProofRoot && matchesManifestRoot) {
-          return {
-            status: 'PASS',
-            evidence: `SHA3-512 Merkle inclusion proof verified (leafIndex=${mp.leafIndex}/${mp.treeSize}, depth=${mp.auditPath.length}, root=${computedRoot.slice(0, 24)}...).`,
-          };
-        }
+      const inc = verifyMerkleInclusion(mp.leafHash, mp.auditPath, mp.leafIndex, mp.treeSize, mp.rootHash);
+      if (!inc.valid) {
         return {
           status: 'FAIL',
-          evidence: `Merkle root mismatch: recomputed=${computedRoot.slice(0, 24)}... vs proofRoot=${String(mp.rootHash).slice(0, 24)}... / manifestRoot=${String(manifest?.merkleRoot).slice(0, 24)}....`,
-        };
-      } catch (err) {
-        return {
-          status: 'FAIL',
-          evidence: `Merkle proof verification error: ${err.message}`,
+          evidence: `RFC 6962 Merkle inclusion proof failed: ${inc.error}`,
         };
       }
+      const matchesManifestRoot = timingSafeHexEqual(inc.computedRoot, manifest?.merkleRoot);
+      if (matchesManifestRoot) {
+        return {
+          status: 'PASS',
+          evidence: `RFC 6962 (0x00/0x01) SHA3-512 Merkle inclusion proof verified (leafIndex=${mp.leafIndex}/${mp.treeSize}, depth=${mp.auditPath.length}, root=${inc.computedRoot.slice(0, 24)}...).`,
+        };
+      }
+      return {
+        status: 'FAIL',
+        evidence: `Merkle root mismatch: recomputed=${inc.computedRoot.slice(0, 24)}... vs manifestRoot=${String(manifest?.merkleRoot).slice(0, 24)}....`,
+      };
     },
 
     // -----------------------------------------------------------------------
@@ -1815,36 +1916,46 @@ export function verifyCaseBundle(bundle, options = {}) {
  * @param {string} keyPrefix
  * @returns {object}
  */
-function sealSampleBundle(unsignedBundle, keyPrefix) {
-  const fullImgSha3 = unsignedBundle.evidenceManifest.fullImageHashSha3_512;
-  const leaf0 = computeMerkleLeafHash(fullImgSha3);
-  const leaf1 = computeMerkleLeafHash(
-    crypto.createHash('sha3-512').update(`${keyPrefix}:manifest-chunk-1`, 'utf8').digest('hex')
-  );
-  const leaf2 = computeMerkleLeafHash(
-    crypto.createHash('sha3-512').update(`${keyPrefix}:manifest-chunk-2`, 'utf8').digest('hex')
-  );
-  const leaf3 = computeMerkleLeafHash(
-    crypto.createHash('sha3-512').update(`${keyPrefix}:manifest-chunk-3`, 'utf8').digest('hex')
-  );
-  const merkle = buildMerkleProof([leaf0, leaf1, leaf2, leaf3], 0);
-  unsignedBundle.evidenceManifest.merkleRoot = merkle.rootHash;
+const RUNTIME_SAMPLE_SEAL_CACHE = new Map();
 
-  const digests = computeDualDigest(unsignedBundle);
+/**
+ * Cryptographically seal an unsigned UCO/CASE 1.3+ bundle with real FIPS 204 ML-DSA-87
+ * and FIPS 205 SLH-DSA-SHAKE-256s signatures via @noble/post-quantum plus RFC 6962 Merkle proof.
+ *
+ * @param {object} unsignedBundle
+ * @param {{ keyPrefix?: string, mlDsaKeyPair?: { publicKey: Uint8Array, secretKey: Uint8Array }, slhDsaKeyPair?: { publicKey: Uint8Array, secretKey: Uint8Array }, merkleLeaves?: string[] }} [options]
+ * @returns {object}
+ */
+export function sealCaseBundleWithDualPqc(unsignedBundle, options = {}) {
+  const keyPrefix = options.keyPrefix || 'syzygy-dfir';
+  const clone = structuredClone(stripSignatureEnvelope(unsignedBundle));
+  const fullImgSha3 = clone.evidenceManifest.fullImageHashSha3_512;
+  const leaves =
+    Array.isArray(options.merkleLeaves) && options.merkleLeaves.length >= 1
+      ? options.merkleLeaves
+      : [
+          computeMerkleLeafHash(fullImgSha3),
+          computeMerkleLeafHash(crypto.createHash('sha3-512').update(`${keyPrefix}:manifest-chunk-1`, 'utf8').digest('hex')),
+          computeMerkleLeafHash(crypto.createHash('sha3-512').update(`${keyPrefix}:manifest-chunk-2`, 'utf8').digest('hex')),
+          computeMerkleLeafHash(crypto.createHash('sha3-512').update(`${keyPrefix}:manifest-chunk-3`, 'utf8').digest('hex')),
+        ];
+  const merkle = buildMerkleProof(leaves, 0);
+  clone.evidenceManifest.merkleRoot = merkle.rootHash;
 
-  const mlPk = deterministicBytes(`${keyPrefix}:ml-dsa-87:pk`, ML_DSA_87_PUBLIC_KEY_BYTES);
-  const mlSig = deterministicBytes(
-    `${keyPrefix}:ml-dsa-87:sig:${digests.dualCombiner}`,
-    ML_DSA_87_SIGNATURE_BYTES
-  );
-  const slhPk = deterministicBytes(`${keyPrefix}:slh-dsa-256s:pk`, SLH_DSA_256S_PUBLIC_KEY_BYTES);
-  const slhSig = deterministicBytes(
-    `${keyPrefix}:slh-dsa-256s:sig:${digests.dualCombiner}`,
-    SLH_DSA_256S_SIGNATURE_BYTES
-  );
+  const digests = computeDualDigest(clone);
+  const msgBytes = buildPqcSigningMessage(digests.dualCombiner);
+  const kp =
+    options.mlDsaKeyPair && options.slhDsaKeyPair
+      ? { mlDsa87: options.mlDsaKeyPair, slhDsa256s: options.slhDsaKeyPair }
+      : generateDualPqcKeyPair(keyPrefix);
+
+  const mlPk = Buffer.from(kp.mlDsa87.publicKey);
+  const mlSig = Buffer.from(ml_dsa87.sign(msgBytes, kp.mlDsa87.secretKey));
+  const slhPk = Buffer.from(kp.slhDsa256s.publicKey);
+  const slhSig = Buffer.from(slh_dsa_shake_256s.sign(msgBytes, kp.slhDsa256s.secretKey));
 
   return {
-    ...unsignedBundle,
+    ...clone,
     signatures: {
       digests: {
         sha512: digests.sha512,
@@ -1884,6 +1995,56 @@ function sealSampleBundle(unsignedBundle, keyPrefix) {
       },
     },
   };
+}
+
+function sealSampleBundle(unsignedBundle, keyPrefix) {
+  const fullImgSha3 = unsignedBundle.evidenceManifest.fullImageHashSha3_512;
+  const leaf0 = computeMerkleLeafHash(fullImgSha3);
+  const leaf1 = computeMerkleLeafHash(
+    crypto.createHash('sha3-512').update(`${keyPrefix}:manifest-chunk-1`, 'utf8').digest('hex')
+  );
+  const leaf2 = computeMerkleLeafHash(
+    crypto.createHash('sha3-512').update(`${keyPrefix}:manifest-chunk-2`, 'utf8').digest('hex')
+  );
+  const leaf3 = computeMerkleLeafHash(
+    crypto.createHash('sha3-512').update(`${keyPrefix}:manifest-chunk-3`, 'utf8').digest('hex')
+  );
+  const merkle = buildMerkleProof([leaf0, leaf1, leaf2, leaf3], 0);
+  unsignedBundle.evidenceManifest.merkleRoot = merkle.rootHash;
+
+  const digests = computeDualDigest(unsignedBundle);
+  const cacheKey = `${keyPrefix}:${digests.dualCombiner}`;
+  const precomputed = PRECOMPUTED_SAMPLE_PQC_SEALS[cacheKey] || RUNTIME_SAMPLE_SEAL_CACHE.get(cacheKey);
+  if (precomputed) {
+    return {
+      ...unsignedBundle,
+      signatures: {
+        digests: {
+          sha512: digests.sha512,
+          sha3_512: digests.sha3_512,
+          domainSeparator: digests.domainSeparator,
+          dualCombiner: digests.dualCombiner,
+        },
+        mlDsa87: structuredClone(precomputed.mlDsa87),
+        slhDsa256s: structuredClone(precomputed.slhDsa256s),
+        merkleProof: {
+          hashAlgorithm: 'SHA3-512',
+          rootHash: merkle.rootHash,
+          leafHash: merkle.leafHash,
+          leafIndex: merkle.leafIndex,
+          treeSize: merkle.treeSize,
+          auditPath: merkle.auditPath,
+        },
+      },
+    };
+  }
+
+  const freshlySigned = sealCaseBundleWithDualPqc(unsignedBundle, { keyPrefix, merkleLeaves: [leaf0, leaf1, leaf2, leaf3] });
+  RUNTIME_SAMPLE_SEAL_CACHE.set(cacheKey, {
+    mlDsa87: structuredClone(freshlySigned.signatures.mlDsa87),
+    slhDsa256s: structuredClone(freshlySigned.signatures.slhDsa256s),
+  });
+  return freshlySigned;
 }
 
 /**
@@ -2567,3 +2728,158 @@ export function formatTextReport(report) {
 
   return `${lines.join('\n')}\n`;
 }
+
+/**
+ * Format a verifyCaseBundle() report as a CycloneDX 1.6 Cryptography Bill of Materials (CBOM)
+ * dynamically reflecting the cryptographic primitives verified in the UCO/CASE bundle.
+ *
+ * @param {object} report
+ * @param {string} [targetFile='case-bundle.json']
+ * @param {object} [bundle]
+ * @returns {object}
+ */
+export function formatCycloneDxCbom(report, targetFile = 'case-bundle.json', bundle = undefined) {
+  const byId = new Map((report?.findings || []).map((f) => [f.ruleId, f]));
+  const components = [
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto-sha512',
+      name: 'SHA-512',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        algorithmProperties: {
+          primitive: 'hash',
+          parameterSetIdentifier: '512',
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 2,
+        },
+        oid: '2.16.840.1.101.3.4.2.3',
+      },
+    },
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto-sha3-512',
+      name: 'SHA3-512',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        algorithmProperties: {
+          primitive: 'hash',
+          parameterSetIdentifier: '512',
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 2,
+        },
+        oid: '2.16.840.1.101.3.4.2.10',
+      },
+    },
+  ];
+
+  if (byId.get('CV-010')?.status === 'PASS') {
+    components.push({
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto-ml-dsa-87',
+      name: 'ML-DSA-87',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        algorithmProperties: {
+          primitive: 'signature',
+          parameterSetIdentifier: '87',
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+        oid: '2.16.840.1.101.3.4.3.19',
+      },
+    });
+  }
+
+  if (byId.get('CV-011')?.status === 'PASS') {
+    const slhAlgo = String(bundle?.signatures?.slhDsa256s?.algorithm || 'SLH-DSA-SHAKE-256s');
+    const isSha2 = /SHA2-/i.test(slhAlgo);
+    components.push({
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto-slh-dsa-256s',
+      name: isSha2 ? 'SLH-DSA-SHA2-256s' : 'SLH-DSA-SHAKE-256s',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        algorithmProperties: {
+          primitive: 'signature',
+          parameterSetIdentifier: '256s',
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+        oid: isSha2 ? '2.16.840.1.101.3.4.3.24' : '2.16.840.1.101.3.4.3.30',
+      },
+    });
+  }
+
+  if (byId.get('CV-016')?.status === 'PASS') {
+    components.push(
+      {
+        type: 'cryptographic-asset',
+        'bom-ref': 'crypto-ml-kem-1024',
+        name: 'ML-KEM-1024',
+        cryptoProperties: {
+          assetType: 'algorithm',
+          algorithmProperties: {
+            primitive: 'kem',
+            parameterSetIdentifier: '1024',
+            classicalSecurityLevel: 256,
+            nistQuantumSecurityLevel: 5,
+          },
+          oid: '2.16.840.1.101.3.4.4.3',
+        },
+      },
+      {
+        type: 'cryptographic-asset',
+        'bom-ref': 'crypto-aes-256-gcm',
+        name: 'AES-256-GCM',
+        cryptoProperties: {
+          assetType: 'algorithm',
+          algorithmProperties: {
+            primitive: 'ae',
+            parameterSetIdentifier: '256',
+            classicalSecurityLevel: 256,
+            nistQuantumSecurityLevel: 2,
+          },
+          oid: '2.16.840.1.101.3.4.1.46',
+        },
+      },
+    );
+  }
+
+  const uuidHex = crypto
+    .createHash('sha256')
+    .update(`${PACKAGE_NAME}:${targetFile}:${report?.computedDigests?.dualCombiner || 'none'}`)
+    .digest('hex');
+  const serialNumber = `urn:uuid:${uuidHex.replace(/^(.{8})(.{4})(.{3})(.{3})(.{12}).*$/, '$1-$2-4$3-a$4-$5')}`;
+
+  return {
+    bomFormat: 'CycloneDX',
+    specVersion: '1.6',
+    serialNumber,
+    version: 1,
+    metadata: {
+      timestamp: new Date().toISOString(),
+      tools: {
+        components: [
+          {
+            type: 'application',
+            name: PACKAGE_NAME,
+            version: PACKAGE_VERSION,
+            publisher: PACKAGE_AUTHOR,
+          },
+        ],
+      },
+      component: {
+        type: 'data',
+        name: String(targetFile || 'case-bundle.json'),
+        properties: [
+          { name: 'syzygy:case:verdict', value: String(report?.verdict || 'UNKNOWN') },
+          { name: 'syzygy:case:scorePct', value: String(report?.scorePct ?? 0) },
+          { name: 'syzygy:case:passedRules', value: `${report?.passedCount ?? 0}/${report?.totalRules ?? 36}` },
+        ],
+      },
+    },
+    components,
+  };
+}
+

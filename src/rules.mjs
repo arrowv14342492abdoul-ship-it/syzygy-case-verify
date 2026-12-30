@@ -1,16 +1,16 @@
 /**
  * @fileoverview 36 deterministic courtroom evidence verification rules (CV-001 through CV-036)
- * across 6 statutory audit families for @syzygy-pqc/case-verify v1.0.0.
+ * across 6 statutory audit families for @syzygy-pqc/case-verify v1.1.0.
  *
  * Strictly lawful, warrant/consent-authorized, zero-exploit, court-admissible DFIR verification only.
- * Zero external runtime dependencies — pure Node.js (>= 18) ESM built-ins only.
+ * Node.js (>= 22) ESM with 1 audited PQC dependency (`@noble/post-quantum` for real FIPS 204/205 verification).
  *
  * Copyright 2026 Syzygy Holdings B.V. (Standalone EU Entity) & Syzygy Defense, Inc. (Standalone US Entity).
  * Licensed under the Apache License, Version 2.0.
  */
 
 export const PACKAGE_NAME = '@syzygy-pqc/case-verify';
-export const PACKAGE_VERSION = '1.0.0';
+export const PACKAGE_VERSION = '1.1.0';
 export const PACKAGE_AUTHOR =
   'Syzygy Holdings B.V. (Standalone EU Entity) & Syzygy Defense, Inc. (Standalone US Entity)';
 export const REPO_URL =
@@ -192,38 +192,38 @@ export const CASE_VERIFY_RULES = Object.freeze([
   Object.freeze({
     id: 'CV-010',
     family: 'DUAL_PQC_CRYPTO_SEAL',
-    title: 'FIPS 204 ML-DSA-87 Signature Integrity & Format (4,627 B)',
+    title: 'FIPS 204 ML-DSA-87 Cryptographic Signature Verification (4,627 B)',
     severity: 'CRITICAL',
     statutoryBasis: 'NIST FIPS 204 (ML-DSA-87, Security Category 5) / NSA CNSA 2.0',
     description:
-      'Verifies presence, Category 5 algorithm metadata, exact FIPS 204 byte lengths (4,627-byte signature and 2,592-byte public key), SHA3-512 key/signature fingerprints, non-degenerate entropy, and exact binding to the recomputed dual-hash combiner.',
+      'Cryptographically verifies the FIPS 204 ML-DSA-87 signature (4,627 B sig / 2,592 B pk) over the recomputed dual-hash combiner using @noble/post-quantum alongside SHA3-512 key/signature fingerprints.',
     remediation:
-      'Sign the recomputed dual-hash combiner with a valid FIPS 204 ML-DSA-87 Category 5 keypair producing an exact 4,627-byte signature and 2,592-byte public key.',
+      'Sign the recomputed dual-hash combiner with a valid FIPS 204 ML-DSA-87 Category 5 keypair producing a mathematically valid 4,627-byte signature and 2,592-byte public key.',
     tags: ['fips-204', 'ml-dsa-87', 'cnsa-2.0', 'pqc-signature'],
   }),
   Object.freeze({
     id: 'CV-011',
     family: 'DUAL_PQC_CRYPTO_SEAL',
-    title: 'FIPS 205 SLH-DSA-256s Signature Integrity & Format (29,792 B)',
+    title: 'FIPS 205 SLH-DSA-256s Cryptographic Signature Verification (29,792 B)',
     severity: 'CRITICAL',
     statutoryBasis: 'NIST FIPS 205 (SLH-DSA-256s, Security Category 5) / Hash-Based Archival Seal',
     description:
-      'Verifies presence, Category 5 algorithm metadata, exact FIPS 205 byte lengths (29,792-byte signature and 64-byte public key), SHA3-512 key/signature fingerprints, non-degenerate entropy, and exact binding to the recomputed dual-hash combiner.',
+      'Cryptographically verifies the FIPS 205 SLH-DSA-256s (SHAKE-256s or SHA2-256s) stateless hash-based signature (29,792 B sig / 64 B pk) over the recomputed dual-hash combiner using @noble/post-quantum.',
     remediation:
-      'Co-sign the recomputed dual-hash combiner with a FIPS 205 SLH-DSA-256s (SHAKE-256s or SHA2-256s) stateless hash-based keypair producing a 29,792-byte signature and 64-byte public key.',
+      'Co-sign the recomputed dual-hash combiner with a valid FIPS 205 SLH-DSA-256s stateless hash-based keypair producing a mathematically valid 29,792-byte signature and 64-byte public key.',
     tags: ['fips-205', 'slh-dsa-256s', 'pqc-signature', 'long-term-archival'],
   }),
   Object.freeze({
     id: 'CV-012',
     family: 'DUAL_PQC_CRYPTO_SEAL',
-    title: 'Full-Image Merkle Root Inclusion Proof',
+    title: 'RFC 6962 Full-Image SHA3-512 Merkle Root Inclusion Proof',
     severity: 'CRITICAL',
-    statutoryBasis: 'RFC 6962-Style SHA3-512 Binary Merkle Tree Artifact Inclusion Proof',
+    statutoryBasis: 'RFC 6962 (0x00/0x01 Domain Separation) SHA3-512 Binary Merkle Inclusion Proof',
     description:
-      'Verifies the SHA3-512 Merkle inclusion proof linking the full-image evidence leaf digest through every sibling node in auditPath to both signatures.merkleProof.rootHash and evidenceManifest.merkleRoot.',
+      'Verifies the SHA3-512 binary Merkle inclusion proof using RFC 6962 0x00 (leaf) / 0x01 (internal node) domain separation and deterministic (leafIndex, treeSize) bit-position verification resolving to both signatures.merkleProof.rootHash and evidenceManifest.merkleRoot.',
     remediation:
-      'Recompute the domain-separated SHA3-512 Merkle tree over all acquisition chunks and attach a valid inclusion auditPath resolving to evidenceManifest.merkleRoot.',
-    tags: ['merkle-tree', 'inclusion-proof', 'sha3-512', 'integrity'],
+      'Recompute the RFC 6962 0x00/0x01 domain-separated SHA3-512 Merkle tree over all acquisition chunks and attach a valid (leafIndex, treeSize)-consistent auditPath resolving to evidenceManifest.merkleRoot.',
+    tags: ['merkle-tree', 'rfc-6962', 'inclusion-proof', 'sha3-512', 'integrity'],
   }),
 
   // =========================================================================
